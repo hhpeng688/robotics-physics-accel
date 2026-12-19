@@ -20,7 +20,7 @@ On GPU (`mujoco_warp`), running `P = 64–128` parallel slabs could potentially 
 For visuotactile sensors (GelSight/TacTip) where the elastomer pad has a fixed rest geometry, precomputing a low-rank rSVD compliance operator (`u = U_r @ (proj_r @ f)`) on a `9×9×4` (`960`-tet) silicone pad gives:
 - `1.5%` Rel L2 (`3.2 µm` max error) at `r = 144` in **`0.33 ms` for 256 batched poses** (vs. `530.2 ms` for full dynamic 3D `<flexcomp>` with `integrator="discrete"`).
 
-**Repo (MIT, reproducible benchmarks + tests)**: `<YOUR_GITHUB_REPO_URL>`
+**Repo (MIT, reproducible benchmarks + tests)**: https://github.com/hhpeng688/robotics-physics-accel
 
 Would love to hear thoughts from the team on:
 1. Whether a `parareal_rollout` example for low-batch long-horizon planning would be useful in `mujoco` / `mujoco_warp`.

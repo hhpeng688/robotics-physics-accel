@@ -20,6 +20,6 @@ surface_disp = (contact_forces @ proj_r_T) @ U_r_T  # (num_envs, M_contact) on C
 
 We packaged a clean, MIT-licensed `TactilePODCompliance` + PyTorch `IsaacLabTactilePODAdapter` (taking batched CUDA `contact_forces` tensors directly from Isaac Lab's `ContactSensor`) with unit tests and benchmarks:
 
-**Repo**: `<YOUR_GITHUB_REPO_URL>`
+**Repo**: https://github.com/hhpeng688/robotics-physics-accel
 
 Would the Isaac Lab / TacEx maintainers be interested in a PR adding this as an optional fast elastomer compliance backend alongside existing Taxim / UIPC / Newton VBD backends?
