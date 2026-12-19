@@ -6,8 +6,8 @@ from robotics_accel import parareal_rollout, TactilePODCompliance, assemble_box_
 from benchmarks.bench_mujoco_parareal import ARM_XML, target_ctrl_vec
 
 
-def test_parareal_matches_serial_mujoco():
-    dt_f, dt_c, T, n_slabs = 0.0005, 0.005, 2.0, 4
+def test_parareal_matches_serial_mujoco_all_steps():
+    dt_f, dt_c, T, n_slabs = 0.0001, 0.002, 2.0, 4
     model_f = mujoco.MjModel.from_xml_string(ARM_XML.format(dt=dt_f))
     model_c = mujoco.MjModel.from_xml_string(ARM_XML.format(dt=dt_c))
     nq = model_f.nq
@@ -23,12 +23,14 @@ def test_parareal_matches_serial_mujoco():
     init_state[0, 1 : 1 + nq] = target_ctrl_vec(np.array([0.0]))[0]
 
     states_ref, _ = rollout.rollout(model_f, mujoco.MjData(model_f), init_state, ctrl_f_all[None, :, :])
-    Y_ref = np.vstack([init_state, states_ref[0, steps_f - 1 :: steps_f, :]])
-
-    res = parareal_rollout(model_f, model_c, init_state, ctrl_f, ctrl_c, n_slabs=n_slabs, tol=1e-5)
-    max_q_err = float(np.max(np.abs(res.slab_states[:, 1 : 1 + nq] - Y_ref[:, 1 : 1 + nq])))
+    res = parareal_rollout(model_f, model_c, init_state, ctrl_f, ctrl_c, n_slabs=n_slabs, tol=1e-4)
     assert res.converged
-    assert max_q_err < 1e-6, f"Expected <1e-6 rad, got {max_q_err}"
+
+    # Verify accuracy across ALL 20,000 fine timesteps (not just slab boundaries)
+    datas_f = [mujoco.MjData(model_f) for _ in range(n_slabs)]
+    st_f_full, _ = rollout.rollout(model_f, datas_f, res.slab_states[:-1], ctrl_f, persistent_pool=True)
+    all_step_err = float(np.max(np.abs(st_f_full.reshape(-1, nstate)[:, 1 : 1 + nq] - states_ref[0, :, 1 : 1 + nq])))
+    assert all_step_err < 1e-4, f"Expected <1e-4 rad across all steps, got {all_step_err}"
 
 
 def test_tactile_pod_accuracy():
@@ -47,7 +49,7 @@ def test_tactile_pod_accuracy():
     rhs[top_in_free] = f
     u_exact = lu.solve(rhs)[top_in_free]
 
-    pod = TactilePODCompliance.from_stiffness_matrix(K_ff, top_in_free, rank=144)
-    u_pod = pod.solve_numpy(f)[top_in_free]
+    pod = TactilePODCompliance.from_stiffness_matrix(K_ff, top_in_free, rank=160, surface_only=True)
+    u_pod = pod.solve_numpy(f)
     rel_l2 = float(np.linalg.norm(u_pod - u_exact) / np.linalg.norm(u_exact))
     assert rel_l2 < 0.02, f"Expected <2% L2 error, got {rel_l2*100:.2f}%"

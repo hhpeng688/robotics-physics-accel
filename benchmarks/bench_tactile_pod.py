@@ -1,95 +1,115 @@
 """
-Reproducible Benchmark 2: Fixed-Geometry rSVD POD Tactile Elastomer Compliance
-vs. Native C++ MuJoCo 3D <flexcomp> FEM + Exact 3D Sparse LU + Rank Pareto Sweep.
+Reproducible Benchmark 2: Strictly Apples-to-Apples 3D Tactile Elastomer Compliance
+High-Resolution Pad (17x17x4 = 1,156 nodes, 3,840 tets, M = 867 surface contact DOFs)
+batched across 4,096 parallel RL environments (Isaac Lab / TacEx regime).
+
+Compares strictly on the EXACT same static 3D linear elasticity operator K u = f:
+  1. Exact 3D FEM Sparse LU (SciPy splu)
+  2. Full Uncompressed Surface Compliance G_surf (867 x 867, 0.00% error)
+  3. Pillar A: Fixed-Geometry rSVD POD Compliance (u = U_r @ (proj_r @ f))
 Run: python benchmarks/bench_tactile_pod.py
 """
 from time import perf_counter
 import numpy as np
 from scipy.sparse.linalg import splu
-import mujoco
 from robotics_accel import TactilePODCompliance, assemble_box_tet_elasticity
 
-TACTILE_XML = """
-<mujoco model="gelsight_tactile_pad">
-  <option timestep="0.001" integrator="discrete" gravity="0 0 0"/>
-  <worldbody>
-    <body name="probe" pos="0 0 0.013">
-      <joint name="px" type="slide" axis="1 0 0"/>
-      <joint name="py" type="slide" axis="0 1 0"/>
-      <joint name="pz" type="slide" axis="0 0 1"/>
-      <geom name="probe_geom" type="sphere" size="0.004"/>
-    </body>
-    <flexcomp name="elastomer" type="grid" count="9 9 4" spacing="0.003 0.003 0.00267"
-              radius="0.001" pos="0 0 0.004" dim="3" mass="0.005">
-      <contact condim="3" solref="0.005 1"/>
-      <elasticity young="2e5" poisson="0.45" damping="0.002"/>
-      <pin id="0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80"/>
-    </flexcomp>
-  </worldbody>
-  <actuator>
-    <position name="ax" joint="px" kp="50" kv="5"/>
-    <position name="ay" joint="py" kp="50" kv="5"/>
-    <position name="az" joint="pz" kp="50" kv="5"/>
-  </actuator>
-</mujoco>
-"""
+try:
+    import mlx.core as mx
+    HAS_MLX = True
+except Exception:
+    HAS_MLX = False
 
 
 def main():
-    n_poses = 256
-    # 1. Native C++ MuJoCo 3D <flexcomp>
-    m = mujoco.MjModel.from_xml_string(TACTILE_XML)
-    d = mujoco.MjData(m)
-    for _ in range(10):
-        d.ctrl[:] = [0.0, 0.0, -0.002]
-        mujoco.mj_step(m, d)
-    t0 = perf_counter()
-    for k in range(n_poses):
-        ang = 2.0 * np.pi * k / n_poses
-        d.ctrl[:] = [0.005 * np.cos(ang), 0.005 * np.sin(ang), -0.0025]
-        mujoco.mj_step(m, d)
-    t_mj = perf_counter() - t0
-
-    # 2. Exact 3D Linear Elasticity Sparse LU
-    K_ff, free_dofs, top_in_free, nodes, top_nodes, n_tets = assemble_box_tet_elasticity()
+    nx, ny, nz = 17, 17, 4
+    K_ff, free_dofs, top_in_free, nodes, top_nodes, n_tets = assemble_box_tet_elasticity(
+        nx=nx, ny=ny, nz=nz, dx=0.0015, dy=0.0015, dz=0.00267, young=2.0e5, poisson=0.45
+    )
     lu = splu(K_ff)
-    M_top = len(top_in_free)
+    M = len(top_in_free)
+    B_envs = 4096
 
     top_xy = nodes[top_nodes, :2]
     center_xy = np.mean(top_xy, axis=0)
-    F_patches = np.zeros((n_poses, M_top), dtype=np.float64)
-    for k in range(n_poses):
-        ang = 2.0 * np.pi * k / n_poses
-        p_xy = center_xy + 0.005 * np.array([np.cos(ang), np.sin(ang)])
-        w = np.exp(-np.sum((top_xy - p_xy) ** 2, axis=1) / (2.0 * (0.0035 ** 2)))
+    rng = np.random.default_rng(42)
+    F_envs = np.zeros((B_envs, M), dtype=np.float32)
+    angles = rng.uniform(0.0, 2.0 * np.pi, size=B_envs)
+    radii = rng.uniform(0.0, 0.007, size=B_envs)
+    for k in range(B_envs):
+        p_xy = center_xy + radii[k] * np.array([np.cos(angles[k]), np.sin(angles[k])])
+        w = np.exp(-np.sum((top_xy - p_xy) ** 2, axis=1) / (2.0 * (0.003 ** 2)))
         w /= max(np.sum(w), 1e-12)
-        F_patches[k, 0::3] = 0.05 * np.cos(ang) * w
-        F_patches[k, 1::3] = 0.05 * np.sin(ang) * w
-        F_patches[k, 2::3] = -0.50 * w
+        F_envs[k, 0::3] = 0.05 * np.cos(angles[k]) * w
+        F_envs[k, 1::3] = 0.05 * np.sin(angles[k]) * w
+        F_envs[k, 2::3] = -0.50 * w
 
-    U_lu = np.zeros((n_poses, len(free_dofs)), dtype=np.float64)
+    # 1. Exact 3D Sparse LU reference (timed on 128 envs, scaled linearly to 4,096)
+    n_ref = 128
+    U_ref = np.zeros((n_ref, M), dtype=np.float64)
     rhs = np.zeros(len(free_dofs), dtype=np.float64)
     t0 = perf_counter()
-    for k in range(n_poses):
+    for k in range(n_ref):
         rhs[:] = 0.0
-        rhs[top_in_free] = F_patches[k]
-        U_lu[k] = lu.solve(rhs)
-    t_lu = perf_counter() - t0
-    u_lu_top = U_lu[:, top_in_free]
+        rhs[top_in_free] = F_envs[k]
+        U_ref[k] = lu.solve(rhs)[top_in_free]
+    t_lu_ref = perf_counter() - t0
+    t_lu_4096 = t_lu_ref * (B_envs / n_ref)
+    max_disp_um = 1e6 * float(np.max(np.abs(U_ref)))
 
-    print(f"MuJoCo {mujoco.__version__} 3D <flexcomp> (256 poses): {t_mj*1e3:.2f} ms ({t_mj*1e3/n_poses:.3f} ms/step)")
-    print(f"Exact 3D FEM Sparse LU (256 poses):          {t_lu*1e3:.2f} ms ({t_lu*1e3/n_poses:.3f} ms/step)\n")
-    print(f"{'Rank r':>8} | {'L2 Err':>8} | {'Max |du|':>10} | {'CPU 256':>10} | {'vs MuJoCo':>10}")
-    print("-" * 58)
-    for r in [96, 128, 144, 208, 243]:
-        pod = TactilePODCompliance.from_stiffness_matrix(K_ff, top_in_free, rank=r)
+    # 2. Full Uncompressed Surface Compliance G_surf (M x M)
+    B_eye = np.zeros((len(free_dofs), M), dtype=np.float64)
+    B_eye[top_in_free, np.arange(M)] = 1.0
+    G_surf = lu.solve(B_eye)[top_in_free, :].astype(np.float32)
+
+    backend = "MLX GPU" if HAS_MLX else "CPU BLAS"
+    if HAS_MLX:
+        G_mx = mx.array(G_surf.T)
+        F_mx = mx.array(F_envs)
+        mx.eval(G_mx, F_mx)
+        _ = F_mx @ G_mx
+        mx.eval(_)
         t0 = perf_counter()
-        U_pod = pod.solve_numpy(F_patches)
-        t_cpu = perf_counter() - t0
-        u_pod_top = U_pod[:, top_in_free]
-        rel_l2 = 100.0 * float(np.linalg.norm(u_pod_top - u_lu_top) / np.linalg.norm(u_lu_top))
-        max_um = 1e6 * float(np.max(np.abs(u_pod_top - u_lu_top)))
-        print(f"{r:>8} | {rel_l2:>7.2f}% | {max_um:>7.2f} um | {t_cpu*1e3:>7.3f} ms | {t_mj/t_cpu:>9.0f}x")
+        for _ in range(20):
+            out_full = F_mx @ G_mx
+            mx.eval(out_full)
+        t_full = (perf_counter() - t0) / 20.0
+    else:
+        _ = F_envs @ G_surf.T
+        t0 = perf_counter()
+        for _ in range(10):
+            _ = F_envs @ G_surf.T
+        t_full = (perf_counter() - t0) / 10.0
+
+    print(f"3D Tactile Pad: {nx}x{ny}x{nz} ({len(nodes)} nodes, {n_tets} tets, M={M} contact DOFs) | Batch={B_envs} RL envs ({backend})")
+    print(f"Max indentation: {max_disp_um:.1f} um")
+    print(f"Exact 3D Sparse LU (4,096 envs):        {t_lu_4096*1e3:.1f} ms ({t_lu_ref*1e3/n_ref:.3f} ms/env)")
+    print(f"Full G_surf ({M}x{M}, {G_surf.nbytes/1e6:.2f} MB, 0.00% err): {t_full*1e3:.3f} ms ({t_lu_4096/t_full:.0f}x vs 3D LU)\n")
+    print(f"{'Rank r':>7} | {'VRAM':>8} | {'L2 Err':>8} | {'Max |du|':>9} | {'4,096 Envs':>10} | {'vs G_surf':>9} | {'vs 3D LU':>9}")
+    print("-" * 76)
+    for r in [128, 192, 256, 384]:
+        pod = TactilePODCompliance.from_stiffness_matrix(K_ff, top_in_free, rank=r, surface_only=True)
+        if HAS_MLX:
+            P_mx, U_mx = pod.to_mlx_arrays()
+            _ = (F_mx @ P_mx) @ U_mx
+            mx.eval(_)
+            t0 = perf_counter()
+            for _ in range(20):
+                out_p = (F_mx @ P_mx) @ U_mx
+                mx.eval(out_p)
+            t_pod = (perf_counter() - t0) / 20.0
+            u_pod_ref = np.array(out_p[:n_ref])
+        else:
+            _ = pod.solve_numpy(F_envs)
+            t0 = perf_counter()
+            for _ in range(10):
+                out_p = pod.solve_numpy(F_envs)
+            t_pod = (perf_counter() - t0) / 10.0
+            u_pod_ref = out_p[:n_ref]
+        rel_l2 = 100.0 * float(np.linalg.norm(u_pod_ref - U_ref) / np.linalg.norm(U_ref))
+        max_um = 1e6 * float(np.max(np.abs(u_pod_ref - U_ref)))
+        mb = (pod.U_r.nbytes + pod.proj_r.nbytes) / 1e6
+        print(f"{r:>7} | {mb:>5.2f} MB | {rel_l2:>7.2f}% | {max_um:>6.2f} um | {t_pod*1e3:>7.3f} ms | {t_full/t_pod:>8.2f}x | {t_lu_4096/t_pod:>8.0f}x")
 
 
 if __name__ == "__main__":
